@@ -1,205 +1,62 @@
-# Rust Workspace Agent Instructions
+# smg-grpc-worker Agent Instructions
+
+## Non-negotiables
+
+- Surgical edits only: every changed line must trace to the request. No drive-by refactors, no reformatting untouched code, no deleting pre-existing dead code (mention it instead).
+- Fix root causes. Never silence a warning, weaken a check, or patch a symptom to make a gate pass.
+- Never report completion while any `just` gate below fails. Report the failure verbatim and stop.
+- Stop and ask when a request is ambiguous, conflicts with existing conventions, or requires credentials, publishing, or destructive operations.
+- When a correction reveals a missing rule, add one specific rule here ("always X for Y", never "be careful with Y"); delete rules that never catch real errors.
 
 ## Scope
 
-- This template targets Rust workspaces only.
-- `bin/` contains CLI binary crates.
-- `crates/` contains reusable library crates.
-- No frontend/web-framework-specific assumptions.
+- This workspace builds the SMG `VllmEngine` gRPC proxy: a Rust gRPC server that implements `proto/vllm_engine.proto` and proxies to a vLLM OpenAI-compatible HTTP backend. `docs/design.md` is the contract — read it before changing the protocol surface.
+- The protocol is `package vllm.grpc.engine` with the `VllmEngine` service (`Generate`, `Embed`, `HealthCheck`, `Abort`, `GetModelInfo`, `GetServerInfo`, `GetTokenizer`). `proto/vllm_engine.proto` imports `common.proto`, which is not in `proto/` yet, so the proto set is incomplete.
+- `crates/common` and `bin/cli-app` are still the upstream template placeholders (a shopping-cart example). The planned product crates are `bin/vllm-proxy/` and `crates/vllm-proxy/` (`server.rs`, `handler.rs`, `backend/{client,types,streaming,model_info}.rs`, `error.rs`).
+- `README.md` is still the old template text and does not describe this project. `workspace.package.repository` is the placeholder `TODO` — set it before any publish.
+- English only in code, comments, docs, and commit messages.
 
-## Tool Usage & Commands
+## Execution
 
-- **NEVER execute `cargo` commands in parallel.** Rust's cargo uses strict file locks on the `target/` directory.
-- ALWAYS run `cargo check`, `cargo build`, or `cargo test` sequentially. Wait for one to finish before starting the next.
-- When fixing errors, execute the file `Write`/`Edit` tool FIRST, wait for it to succeed, and only THEN run `cargo` commands to verify. Do not parallelize file edits with cargo builds.
+- Parallelize aggressively: dispatch subagents for independent research, exploration, and implementation.
+- NEVER run two `cargo` commands concurrently, and never overlap file edits with a running `cargo` command (`target/` file lock): finish edits, wait, then run.
+- NEVER use `git worktree`. Edit the current branch in place.
+- TDD for behavior changes: failing test first, smallest change to pass, then run `just test` again and fix the failures it exposes.
 
-## Cargo Workspace Rules (Critical)
+## Verification loop
 
-1. Never manually type dependency versions in `Cargo.toml`; use `cargo add`.
-2. Add workspace-level dependencies with:
-
-   ```bash
-   cargo add <crate> --workspace
-   ```
-
-3. Add sub-crate dependencies with:
-
-   ```bash
-   cargo add <crate> -p <crate-name> --workspace
-   ```
-
-4. Root `[workspace.dependencies]` must use numeric versions only.
-5. Root `[workspace.dependencies]` must not carry features by default.
-6. Sub-crates must use `workspace = true` for `version`, `edition`, and shared dependencies.
-
-## Preferred Dependencies and Versions
-
-When introducing new dependencies, prefer these versions unless compatibility requires an upgrade:
-
-```toml
-# rust
-clap = "4.6.0"
-config = "0.15.22"
-eyre = "0.6.12"
-serde = "1.0.228"
-thiserror = "2.0.18"
-tokio = "1.50.0"
-tracing = "0.1.44"
-tracing-subscriber = "0.3.23"
-tracing-opentelemetry = "0.32.1"
-opentelemetry = "0.31.0"
-opentelemetry-otlp = "0.31.1"
-sqlx = "=0.9.0-alpha.1"
-utoipa = "5.4.0"
-utoipa-swagger-ui = "9.0.2"
-arc-swap = "1.9.0"
-hpx = "2.4.3"
-scc = "3.6.11"
-winnow = "1.0.0"
-shadow-rs = "1.7.1"
-ecdysis = "1.0.1"
-```
-
-## Dependency Priority and Forbidden Choices
-
-- HTTP client preference: `hpx` (with `rustls`) over `reqwest`.
-- Concurrent map/set preference: `scc` over `dashmap` and `RwLock<HashMap<...>>`.
-- Parsing preference: `winnow` or `pest` over ad-hoc manual parsing.
-- Read-heavy shared state: `arc-swap` over `RwLock`.
-- Forbidden by default: `anyhow`, `log`, `reqwest`, `dashmap`.
-
-## Engineering Principles
-
-### Rust Implementation Guidelines
-
-1. Error handling:
-   - Application layer: `eyre`.
-   - Library layer: `thiserror`.
-2. Database (`sqlx`):
-   - Prefer runtime queries (`sqlx::query_as`).
-   - DB structs should derive `sqlx::FromRow`.
-   - Avoid compile-time `sqlx::query!` macros by default.
-3. Concurrency:
-   - Prefer lock-free/container-first approaches (`scc`, `ArcSwap`).
-   - Avoid `Arc<Mutex<T>>` when better alternatives are available.
-4. Observability:
-   - Logging: `tracing` only.
-   - Metrics/traces: OpenTelemetry OTLP gRPC.
-   - Prometheus should not be the default instrumentation path.
-5. API docs:
-   - Generate OpenAPI with `utoipa` when exposing HTTP APIs.
-6. Configuration:
-   - Use the `config` crate and external configuration files (prefer TOML).
-7. Binaries:
-   - Use `ecdysis` for graceful restart/reload flows in daemon/server binaries.
-8. Safety:
-   - Use `unsafe` only when strictly necessary and document the safety invariants.
-
-### Key Design Principles
-
-- Modularity: Design each crate so it can be used as a standalone library with clear boundaries and minimal hidden coupling.
-- Performance: Prefer architectures that support parallelism, memory-mapped I/O for large read-heavy workloads, optimized data structures, and lock-free data types.
-- Extensibility: Use traits and generic types to support multiple implementations without invasive refactors.
-- Type Safety: Maintain strong static typing across interfaces and internals, with minimal use of dynamic dispatch.
-
-### Performance Considerations
-
-- Avoid allocations in hot paths; prefer references and borrowing to reduce allocation and copy overhead.
-- Use `rayon` for CPU-bound parallel processing.
-- Use `tokio` async/await for I/O-bound concurrency.
-
-### Concurrency and Async Execution
-
-- Prefer atomic types (`AtomicUsize`, `AtomicBool`, etc.) with explicit `Ordering` for simple shared state.
-- Use `scc` for highly concurrent maps/sets; avoid `Arc<RwLock<HashMap<...>>>` and `Arc<Mutex<HashMap<...>>>` on hot paths.
-- Use `moka` for concurrent caches instead of custom LRU implementations.
-- Prefer `parking_lot::{Mutex, RwLock}` over `std::sync` locks for synchronous locking.
-- Release `std::sync::Mutex` and `parking_lot::Mutex` guards before hitting any `.await` point.
-- Use `tokio::sync::Mutex` for locks that span across `.await` points.
-- Use `tokio::task::spawn_blocking` for CPU-bound work and blocking I/O.
-- Batch work or use bounded worker patterns instead of spawning massive volumes of tiny Tokio tasks.
-- Channel selection:
-  - Async-to-Async: `tokio::sync::mpsc` / `tokio::sync::broadcast`
-  - Sync/MPMC: `crossbeam-channel` or `flume`
-  - Avoid `std::sync::mpsc`
-
-### Memory and Allocation
-
-- For binary server applications, configure `tikv-jemallocator` or `mimalloc`.
-- For trusted internal hash keys, prefer `ahash` or `rustc-hash` over default SipHash-based maps.
-- Use `compact_str` or `smol_str` for small-string-heavy paths.
-- Prefer `beef::Cow` over `std::borrow::Cow` when minimizing footprint.
-- Use `bytes::Bytes` / `bytes::BytesMut` for network buffers; pass `Bytes` instead of cloning `Vec<u8>`.
-- For critical serialization hot paths, prefer `rkyv` or `zerocopy`; reserve `serde_json` for config and non-critical APIs.
-
-### Type and Layout
-
-- Order struct fields from largest to smallest unless stronger semantic grouping is required.
-- Use `#[repr(C)]` / `#[repr(packed)]` only for FFI or fixed protocol layout requirements.
-- Keep error types compact on hot paths; box large error payloads when needed to reduce `Result<T, E>` size.
-- Prefer typestate-style APIs for compile-time state transitions instead of runtime state checks.
-
-### Tooling and Hot Paths
-
-- Keep code clean under `clippy::pedantic`, `clippy::nursery`, and `clippy::cargo` (allow `missing_errors_doc` for non-public APIs when needed).
-- Use `#[inline]` for tiny methods called in hot loops or on every request, especially across crate boundaries.
-- Mark cold error paths with `#[cold]` and `#[inline(never)]` when it improves hot-path instruction locality.
-
-### Common Pitfalls
-
-- Keep async tasks non-blocking; offload CPU-bound work to `spawn_blocking` or `rayon`.
-- Handle errors explicitly and consistently with the `?` operator and concrete error types.
-
-### What to Avoid
-
-- Incomplete implementations: finish features before submitting.
-- Large, sweeping changes: keep changes focused and reviewable.
-- Mixing unrelated changes: keep one logical change per commit.
-
-## Foundry Rules (If Solidity Exists)
-
-- Use `soldeer` for dependencies; do not use git submodules.
-- Required commands:
-  - `forge soldeer install`
-  - `forge soldeer update`
-  - `forge build`
-  - `forge test`
-
-## Development Workflow
-
-When fixing failures, identify root cause first, then apply idiomatic fixes instead of suppressing warnings or patching symptoms.
-
-Use outside-in development for behavior changes:
-
-- **Git Restrictions:** NEVER use `git worktree`. All code modifications MUST be made directly on the current branch in the existing working directory.
-- drive implementation with failing crate-local unit tests and `proptest` properties in the affected crate,
-- keep `proptest` in the normal `cargo test` loop instead of creating a separate property-test command,
-- treat `cargo-fuzz` as conditional planning work rather than baseline template setup,
-
-After each feature or bug fix, run:
+After each feature or bug fix, in order; any failure means the task is not done:
 
 ```bash
 just format
 just lint
 just test
-just test-all
 ```
 
-If any command fails, report the failure and do not claim completion.
+`just lint` is the CI gate: `typos`, `rumdl`, `taplo fmt --check`, `cargo +nightly fmt --check`, `cargo +nightly clippy -D warnings`, `cargo machete`. `just ci` adds `test-all` and `build`.
 
-## Testing Requirements
+## Rust workspace rules
 
-- Unit tests: colocate with implementation (`#[cfg(test)]`).
-- Prefer example-based unit tests for named business cases and edge cases, and reserve `proptest` for invariants that should hold across many generated inputs.
-- Property tests: colocate `proptest` coverage with the crate logic it exercises so it runs through the ordinary `cargo test` path.
-- Benchmarks: only plan or add Criterion when the scope includes an explicit latency SLA, throughput target, or known hot path in a specific crate.
-- Benchmark workflow: when benchmarking is justified, add Criterion only in the affected crate instead of pre-seeding benchmark scaffolding across the workspace.
-- Fuzz tests: only plan or add `cargo-fuzz` when a crate parses hostile input, implements protocols, decodes binary formats, or contains meaningful `unsafe` code.
-- Fuzz workflow: when fuzzing is justified, generate the standard layout in the affected crate with `cargo fuzz init`, then run targets with `cargo fuzz run <target>` instead of pre-seeding a `fuzz/` directory in every starter.
-- For `/pb-plan` work, mark benchmarking as `conditional` or `N/A` unless the scope explicitly includes a performance requirement or hot path, and mark fuzzing as `conditional` or `N/A` unless the scope explicitly includes parser-like, protocol, binary-decoding, or `unsafe`-heavy code.
-- Integration tests: place in crate-level `tests/`.
-- Add tests for behavioral changes and public API changes.
+- Edition 2024, resolver 3. Workspace lints live in the root `Cargo.toml`; members opt in with `[lints] workspace = true`.
+- `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, `print_stdout` and `print_stderr` are `deny`, and `rust_2018_idioms` is `deny` here. The only sanctioned escape hatch is `#[expect(lint, reason = "...")]`; `bin/cli-app` still carries a crate-level `#![allow(clippy::print_stdout)]`, which contradicts the `allow_attributes = "deny"` policy — replace it when the real crate lands.
+- TOML is formatted with `taplo` and `.taplo.toml` (dependency keys are reordered, `package` keys are not); do not introduce `cargo sort`, which CI does not install.
+- There is no `rust-toolchain.toml`: CI installs nightly, so use `cargo +nightly fmt` and `cargo +nightly clippy` exactly as the Justfile does. There is no `.cargo/config.toml`, so no `rustc-wrapper` has to be cleared.
+- Profiles are tuned for iteration: `[profile.dev] opt-level = 1` with `[profile.dev.package."*"] opt-level = 3` so dependencies stay optimized while the workspace itself compiles fast. Keep both.
+- Never hand-type dependency versions. Shared crates go into root `[workspace.dependencies]` and members reference them with `workspace = true`.
 
-## Language Requirement
+## Dependency choices
 
-- Documentation, comments, and commit messages must be English only.
+- gRPC server: `tonic`; the vLLM backend is reached over HTTP with `hpx` (rustls) — never `reqwest`.
+- Errors: `thiserror` in the library crates, `eyre` in the binary. Concrete error types through `?`; never string errors.
+- Observability: `tracing` plus `tracing-subscriber`; metrics and traces are not part of this workspace yet.
+- Config: `config` crate with TOML files, as `docs/design.md` describes for `bin/vllm-proxy/config.rs`.
+- Shared state: the model-info cache is `ArcSwap`; never a `RwLock<HashMap<...>>` on a request path.
+- The root `[workspace.dependencies]` already lists `tokio`, `serde`, `config`, `eyre`, `tracing` and `tracing-subscriber` for the product crates; use them instead of adding a second HTTP or async runtime.
+
+## Code conventions
+
+- The proxy is a pure translation layer: it never inspects or rewrites token representations, it only translates between the gRPC `VllmEngine` service and the vLLM OpenAI-compatible API.
+- `Generate` is server-streaming: translate the vLLM SSE stream into gRPC server-streaming responses and forward token ids in real time; the SSE parser belongs in `backend/streaming.rs`.
+- Long-running requests use the RAII request guard and the `CancellationToken` abort path described in `docs/design.md` so that a dropped client cancels the upstream HTTP call.
+- `proptest` properties live next to the crate logic they exercise and run in the ordinary `cargo test` loop; example-based unit tests stay the default inner loop.
+- Every public item needs a doc comment: `missing_docs` is `warn` at the workspace level, and `missing_debug_implementations` is `warn` too.
